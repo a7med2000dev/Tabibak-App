@@ -1,0 +1,172 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- helpers ----------
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function me() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isActive() {
+      return signedIn() && me().status == 'active';
+    }
+
+    function isPatient() {
+      return isActive() && me().role == 'patient';
+    }
+
+    function isDoctor() {
+      return isActive() && me().role == 'doctor';
+    }
+
+    function isAdmin() {
+      return isActive() && me().role == 'admin';
+    }
+
+    function onlyChanges(fields) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(fields);
+    }
+
+    // ---------- users ----------
+    // New accounts are always patient + active. Role and status never change from the app.
+    match /users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow create: if signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.role == 'patient'
+        && request.resource.data.status == 'active'
+        && request.resource.data.keys().hasOnly(['role', 'status', 'displayName', 'email', 'createdAt', 'updatedAt'])
+        && request.resource.data.createdAt == request.time;
+      allow update: if signedIn()
+        && request.auth.uid == uid
+        && onlyChanges(['displayName', 'updatedAt', 'fcmToken']);
+      allow delete: if false;
+    }
+
+    match /patientProfiles/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow create, update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['gender', 'birthDate', 'area', 'phone', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // Doctor profiles are public for signed-in users (patients browse doctors).
+    // Only Cloud Functions (admin) write verification fields.
+    match /doctorProfiles/{uid} {
+      allow read: if signedIn();
+      allow update: if isDoctor() && request.auth.uid == uid && onlyChanges(['bio', 'updatedAt']);
+      allow create, delete: if false;
+    }
+
+    // ---------- clinics ----------
+    match /clinics/{clinicId} {
+      allow read: if signedIn();
+      allow update: if isAdmin()
+        && resource.data.adminUid == request.auth.uid
+        && onlyChanges(['name', 'clinicType', 'area', 'address', 'location', 'workingHours', 'phone', 'infoUpdatedAt'])
+        && request.resource.data.clinicType in ['clinic', 'field_medical_point']
+        && request.resource.data.infoUpdatedAt == request.time;
+      allow create, delete: if false;
+    }
+
+    // ---------- time slots ----------
+    // Created and changed only by Cloud Functions (overlap check + booking transaction).
+    match /timeSlots/{slotId} {
+      allow read: if signedIn();
+      allow write: if false;
+    }
+
+    // ---------- appointments ----------
+    // Created only by the booking Cloud Function. Status changes go through functions too.
+    match /appointments/{id} {
+      allow read: if signedIn() && (
+        resource.data.patientId == request.auth.uid
+        || (isDoctor() && resource.data.doctorId == request.auth.uid)
+        || isAdmin()
+      );
+      allow write: if false;
+    }
+
+    // ---------- consultations ----------
+    match /consultations/{id} {
+      function isMine() {
+        return resource.data.patientId == request.auth.uid;
+      }
+      function isMyDoctor() {
+        return isDoctor() && resource.data.doctorId == request.auth.uid;
+      }
+
+      allow read: if signedIn() && (isMine() || isMyDoctor());
+
+      allow create: if isPatient()
+        && request.resource.data.patientId == request.auth.uid
+        && request.resource.data.status == 'submitted'
+        && request.resource.data.keys().hasOnly(['patientId', 'patientName', 'doctorId', 'doctorName', 'title', 'symptoms', 'duration', 'notes', 'status', 'fromDraft', 'createdAt', 'updatedAt'])
+        && exists(/databases/$(database)/documents/doctorProfiles/$(request.resource.data.doctorId))
+        && request.resource.data.title is string && request.resource.data.title.size() > 0
+        && request.resource.data.createdAt == request.time;
+
+      // Status transitions are done by Cloud Functions.
+      allow update, delete: if false;
+
+      match /messages/{messageId} {
+        function parent() {
+          return get(/databases/$(database)/documents/consultations/$(id)).data;
+        }
+        allow read: if signedIn() && (
+          parent().patientId == request.auth.uid
+          || (isDoctor() && parent().doctorId == request.auth.uid)
+        );
+        allow create: if signedIn()
+          && request.resource.data.senderId == request.auth.uid
+          && request.resource.data.kind == 'message'
+          && request.resource.data.text is string
+          && request.resource.data.text.size() > 0
+          && request.resource.data.text.size() <= 4000
+          && request.resource.data.createdAt == request.time
+          && parent().status != 'closed'
+          && (
+            (parent().patientId == request.auth.uid && request.resource.data.senderRole == 'patient')
+            || (isDoctor() && parent().doctorId == request.auth.uid && request.resource.data.senderRole == 'doctor')
+          );
+        allow update, delete: if false;
+      }
+    }
+
+    // ---------- medical files ----------
+    match /medicalFiles/{id} {
+      allow read: if signedIn() && (
+        resource.data.ownerId == request.auth.uid
+        || (isDoctor() && resource.data.doctorId == request.auth.uid)
+      );
+      allow create: if isPatient()
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.contentType in ['application/pdf', 'image/jpeg', 'image/png']
+        && request.resource.data.size <= 10 * 1024 * 1024
+        && request.resource.data.storagePath.matches('medical/' + request.auth.uid + '/.*');
+      allow update, delete: if false;
+    }
+
+    // ---------- notifications ----------
+    match /notifications/{id} {
+      allow read: if signedIn() && resource.data.userId == request.auth.uid;
+      allow update: if signedIn() && resource.data.userId == request.auth.uid && onlyChanges(['read']);
+      allow create, delete: if false;
+    }
+
+    // ---------- AI assistant chats ----------
+    match /aiChats/{uid}/messages/{id} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow write: if false;
+    }
+
+    match /auditLogs/{id} {
+      allow read, write: if false;
+    }
+  }
+}

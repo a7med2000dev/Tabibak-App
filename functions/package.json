@@ -1,0 +1,25 @@
+{
+  "name": "functions",
+  "private": true,
+  "main": "lib/index.js",
+  "type": "commonjs",
+  "engines": {
+    "node": "24"
+  },
+  "scripts": {
+    "build": "tsc -p .",
+    "serve": "npm run build && firebase emulators:start --project demo-tabibak",
+    "seed": "npm run build && node lib/seed.js",
+    "test:rules": "firebase emulators:exec --project demo-tabibak --only firestore,storage \"vitest run\""
+  },
+  "dependencies": {
+    "firebase-admin": "^14.5.1",
+    "firebase-functions": "^7.4.0"
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^6.0.0",
+    "firebase": "^13.4.0",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}
